@@ -1,6 +1,6 @@
 {
   "name": "secureai-scan",
-  "version": "0.9.0",
+  "version": "0.14.0",
   "description": "AST-based AI security scanner for TypeScript, JavaScript, and Python with dataflow evidence for prompt injection, MCP, Agent Skill, and RAG risks.",
   "author": "Akshay Kanthed",
   "license": "MIT",
@@ -47,9 +47,11 @@
   "publishConfig": {
     "access": "public"
   },
+  "mcpName": "io.github.akanthed/secureai-scan",
   "type": "module",
   "bin": {
-    "secureai-scan": "dist/index.js"
+    "secureai-scan": "dist/index.js",
+    "secureai-scan-mcp": "mcp-server/index.js"
   },
   "files": [
     "dist",
@@ -75,15 +77,19 @@
     "release:check": "npm test && npm run coverage && npm run regression && npm pack --dry-run --ignore-scripts",
     "prepack": "npm run build",
     "prepublishOnly": "npm run release:check",
-    "sync-advisories": "node scripts/sync-advisories.js"
+    "sync-advisories": "node scripts/sync-advisories.js",
+    "ecosystem": "npm run build && node scripts/ecosystem-scan.js",
+    "corpus": "npm run build && node scripts/corpus-run.js"
   },
   "dependencies": {
     "commander": "^15.0.0",
+    "js-yaml": "^5.3.0",
     "tree-sitter": "^0.25.1",
     "tree-sitter-python": "^0.25.0",
     "ts-morph": "^28.0.0"
   },
   "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
     "@types/node": "^26.1.2",
     "c8": "^12.0.0",
     "typescript": "^7.0.2"

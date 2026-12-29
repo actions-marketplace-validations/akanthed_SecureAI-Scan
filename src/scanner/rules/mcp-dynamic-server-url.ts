@@ -1,7 +1,7 @@
 import { Node, SyntaxKind } from "ts-morph";
 import type { Finding, Rule, RuleContext } from "../types.js";
 import { getFileFunctions, getNodeLine, getRelativeFilePath } from "../../utils/ast.js";
-import { isTestFilePath, evidenceConfidence } from "../confidence.js";
+import { isTestFilePath, evidenceConfidence, identifierTokens } from "../confidence.js";
 
 // Properties in MCP server config that hold the endpoint URL
 const MCP_URL_PROPS = [
@@ -39,48 +39,101 @@ const MCP_CONFIG_CONTEXTS = [
 // "params"/"body"/"query"/"headers"-named argument as request-tainted.
 const REQUEST_SOURCES = ["req.", "request.", "ctx."];
 
+function isMcpName(name: string): boolean {
+  const lower = name.toLowerCase();
+  if (MCP_CONFIG_CONTEXTS.some((ctx) => ctx !== "mcp" && lower.includes(ctx))) return true;
+  return identifierTokens(name).includes("mcp");
+}
+
+/**
+ * Is this object literal the configuration of an MCP server or client? Judged
+ * by what the object is *given to or stored as* — the variable or property it
+ * is assigned to, or the callee it is passed to — never by the text around it.
+ * The old check looked for "mcp" anywhere in the six enclosing ancestors' text,
+ * which inside an MCP server's own codebase is every ancestor: found scanning
+ * czlonkowski/n8n-mcp, where `logger.info("...", { url: req.url })` in an HTTP
+ * handler was reported as a critical dynamic MCP server URL.
+ */
 export function isMcpConfigContext(node: Node): boolean {
   let current: Node | undefined = node.getParent();
-  let depth = 0;
-  while (current && depth < 6) {
-    const text = current.getText().toLowerCase();
-    if (MCP_CONFIG_CONTEXTS.some((ctx) => text.includes(ctx))) return true;
-    if (Node.isVariableDeclaration(current)) {
-      const name = current.getName().toLowerCase();
-      if (MCP_CONFIG_CONTEXTS.some((ctx) => name.includes(ctx))) return true;
+  while (current) {
+    if (Node.isVariableDeclaration(current) || Node.isPropertyDeclaration(current)) {
+      return isMcpName(current.getName());
+    }
+    if (Node.isPropertyAssignment(current)) {
+      if (isMcpName(current.getNameNode().getText().replace(/['"`]/g, ""))) return true;
+    } else if (Node.isCallExpression(current) || Node.isNewExpression(current)) {
+      return isMcpName(current.getExpression().getText());
+    } else if (
+      !Node.isObjectLiteralExpression(current) &&
+      !Node.isArrayLiteralExpression(current) &&
+      !Node.isAsExpression(current) &&
+      !Node.isSatisfiesExpression(current) &&
+      !Node.isParenthesizedExpression(current) &&
+      !Node.isSpreadAssignment(current)
+    ) {
+      return false;
     }
     current = current.getParent();
-    depth++;
   }
   return false;
 }
 
-export function isUserControlledValue(valueNode: Node, taintedVars: Set<string>): boolean {
+/**
+ * Request-derived variables, tracked as *declarations* rather than names. A
+ * name is not an identity: found scanning browserbase/mcp-server-browserbase,
+ * where `const url = new URL(req.url)` inside an HTTP request handler tainted
+ * the unrelated `let url` in the same file's `listen()` callback (the server's
+ * own bound address), producing a critical MCP002 on a printed sample config.
+ */
+export type TaintedDeclarations = Set<Node>;
+
+function variableDeclarationOf(identifier: Node): Node | undefined {
+  try {
+    return identifier.getSymbol()?.getDeclarations().find((decl) => Node.isVariableDeclaration(decl));
+  } catch {
+    return undefined;
+  }
+}
+
+function isTaintedIdentifier(identifier: Node, tainted: TaintedDeclarations): boolean {
+  const decl = variableDeclarationOf(identifier);
+  return decl !== undefined && tainted.has(decl);
+}
+
+export function isUserControlledValue(valueNode: Node, tainted: TaintedDeclarations): boolean {
   const text = valueNode.getText();
   if (REQUEST_SOURCES.some((src) => text.includes(src))) return true;
-  if (Node.isIdentifier(valueNode) && taintedVars.has(valueNode.getText())) return true;
+  if (Node.isIdentifier(valueNode)) return isTaintedIdentifier(valueNode, tainted);
   if (Node.isTemplateExpression(valueNode)) {
     const identifiers = valueNode.getDescendantsOfKind(SyntaxKind.Identifier);
-    return identifiers.some((id) => taintedVars.has(id.getText()));
+    return identifiers.some((id) => isTaintedIdentifier(id, tainted));
   }
   return false;
 }
 
-export function collectRequestDerivedVars(fnNode: Node): Set<string> {
-  const tainted = new Set<string>();
-  for (const param of "getParameters" in fnNode ? (fnNode as any).getParameters() : []) {
-    const nameNode = param.getNameNode?.();
-    if (nameNode && Node.isIdentifier(nameNode)) tainted.add(nameNode.getText());
-  }
+export function collectRequestDerivedVars(fnNode: Node): TaintedDeclarations {
+  const tainted: TaintedDeclarations = new Set<Node>();
+  // Deliberately does NOT seed `tainted` from the function's own parameter
+  // names. That treated every parameter of every function as "user
+  // input" regardless of the function's role — found scanning
+  // BerriAI/litellm's ui/litellm-dashboard: extractMCPToken(url: string), a
+  // pure URL-parsing utility with no request boundary anywhere nearby, was
+  // flagged purely because it has a parameter named "url" that ends up in
+  // an object literal under a `baseUrl` key. The known-vulnerable fixture
+  // (mcp_dynamic_url.ts) doesn't rely on this: it matches `req.body.serverUrl`
+  // directly via REQUEST_SOURCES text below. Only actual evidence — a
+  // variable initialized from a request-shaped expression, or propagated
+  // from another tainted variable — should seed this set.
   for (const decl of fnNode.getDescendantsOfKind(SyntaxKind.VariableDeclaration)) {
     const init = decl.getInitializer();
     if (!init) continue;
     const initText = init.getText();
     if (REQUEST_SOURCES.some((src) => initText.includes(src))) {
-      tainted.add(decl.getName());
+      tainted.add(decl);
     }
-    if (Node.isIdentifier(init) && tainted.has(init.getText())) {
-      tainted.add(decl.getName());
+    if (Node.isIdentifier(init) && isTaintedIdentifier(init, tainted)) {
+      tainted.add(decl);
     }
   }
   return tainted;

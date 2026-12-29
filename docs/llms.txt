@@ -9,6 +9,10 @@ The TypeScript/JavaScript engine uses ts-morph AST analysis. The Python engine u
 Project: https://github.com/akanthed/SecureAI-Scan
 Package: https://www.npmjs.com/package/secureai-scan
 Browser MCP scanner: https://akanthed.github.io/SecureAI-Scan/
+How to detect MCP tool poisoning: https://akanthed.github.io/SecureAI-Scan/mcp-tool-poisoning.html
+How to detect prompt injection in code: https://akanthed.github.io/SecureAI-Scan/prompt-injection-detection.html
+Real-world findings (regression scan against public repos): https://github.com/akanthed/SecureAI-Scan/blob/main/docs/RealWorldFindings.md
+FAQ: https://github.com/akanthed/SecureAI-Scan/blob/main/docs/FAQ.md
 Release assurance: https://github.com/akanthed/SecureAI-Scan/blob/main/docs/ReleaseAssurance.md
 Latest benchmark: https://github.com/akanthed/SecureAI-Scan/blob/main/docs/benchmarks/v0.9.0.json
 Security policy: https://github.com/akanthed/SecureAI-Scan/blob/main/SECURITY.md

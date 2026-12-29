@@ -9,7 +9,7 @@ inputs:
   scanner-version:
     description: "Exact secureai-scan npm version to install"
     required: false
-    default: "0.9.0"
+    default: "0.14.0"
   path:
     description: "Path to scan"
     required: false
@@ -55,6 +55,6 @@ runs:
 
     - name: Upload SARIF to GitHub code scanning
       if: ${{ inputs.upload-sarif == 'true' && always() }}
-      uses: github/codeql-action/upload-sarif@v4.37.3
+      uses: github/codeql-action/upload-sarif@v4.37.7
       with:
         sarif_file: ${{ inputs.sarif-file }}

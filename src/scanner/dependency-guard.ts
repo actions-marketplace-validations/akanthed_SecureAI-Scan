@@ -6,6 +6,7 @@ import { findMcpConfigFiles, parseServers } from "./mcp-config-scanner.js";
 import { parseExactVersion, versionSatisfiesRange } from "./semver.js";
 import { evidenceConfidence } from "./confidence.js";
 import { stripBom } from "../utils/text.js";
+import { launchedPackage } from "../utils/launch.js";
 
 export interface DependencyGuardOptions {
   rootPath: string;
@@ -126,8 +127,11 @@ export function scanKnownMaliciousPackages(rootPath: string, skipPaths?: string[
 
     for (const advisory of advisories) {
       const inRange = advisoryCoversVersion(advisory, exact);
-      if (advisory.kind === "malicious") {
+      if (advisory.kind === "malicious" && !advisory.exactOnly) {
         if (inRange !== false) malicious.push(advisory);
+      } else if (advisory.kind === "malicious") {
+        if (inRange === true) malicious.push(advisory);
+        else if (inRange === undefined) unresolved.push(advisory);
       } else if (inRange === true) {
         confirmed.push(advisory);
       } else if (inRange === undefined) {
@@ -148,7 +152,7 @@ export function scanKnownMaliciousPackages(rootPath: string, skipPaths?: string[
     if (confirmed.length > 0) {
       findings.push(
         advisoryFinding(candidate, confirmed, "high", "proven", {
-          summary: `${candidate.name}@${candidate.version} is inside the affected range of ${plural(confirmed.length, "advisory", "advisories")}.`,
+          summary: `${candidate.name}@${candidate.version} is inside the affected range of ${advisoryLabel(confirmed)}.`,
           recommendation: `Update ${candidate.name} past the affected range (${confirmed[0].affectedVersions ?? "see reference"}). Reference: ${confirmed[0].reference}`,
         }),
       );
@@ -216,6 +220,16 @@ function rangeSuffix(advisory: PackageAdvisory): string {
   return advisory.affectedVersions ? ` (affected: ${advisory.affectedVersions})` : "";
 }
 
+const ADVISORY_ID = /\b(?:CVE-\d{4}-\d{4,}|GHSA(?:-[23456789cfghjmpqrvwx]{4}){3})\b/i;
+
+/** "CVE-2025-6514", or "3 advisories (CVE-…, GHSA-…, …)": never a bare "advisory". */
+function advisoryLabel(advisories: PackageAdvisory[]): string {
+  const ids = [...new Set(advisories.map((a) => ADVISORY_ID.exec(`${a.reference} ${a.reason}`)?.[0]).filter((id): id is string => !!id))];
+  if (advisories.length === 1) return ids[0] ?? "a published advisory";
+  const shown = ids.slice(0, 3).join(", ");
+  return `${advisories.length} advisories${shown ? ` (${shown}${ids.length > 3 ? ", …" : ""})` : ""}`;
+}
+
 function plural(n: number, one: string, many: string): string {
   return n === 1 ? one : `${n} ${many}`;
 }
@@ -238,7 +252,7 @@ function collectMcpConfigPackages(rootPath: string, skipPaths?: string[]): Packa
       const runner = command.split(/[\\/]/).pop() ?? "";
       const ecosystem = runner === "uvx" ? "pypi" : runner === "npx" || runner === "pnpx" || runner === "bunx" ? "npm" : undefined;
       if (!ecosystem) continue;
-      const pkg = (server.args ?? []).find((a) => !a.startsWith("-"));
+      const pkg = launchedPackage(server.args ?? []);
       if (!pkg) continue;
       // Split a version suffix: name@1.2.3 / @scope/name@1.2.3
       const at = pkg.lastIndexOf("@");
@@ -283,6 +297,11 @@ class RegistryExistenceChecker implements PackageExistenceChecker {
       return true;
     }
   }
+}
+
+/** The root manifests DEP001-DEP003 read. */
+export function dependencyManifests(rootPath: string): string[] {
+  return ["package.json", "requirements.txt"].filter((file) => fs.existsSync(path.join(path.resolve(rootPath), file)));
 }
 
 function collectDependencyCandidates(rootPath: string): PackageCandidate[] {

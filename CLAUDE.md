@@ -71,6 +71,7 @@ node dist/index.js bom .
 - **TS/JS**: AST-based via `ts-morph` (`src/scanner/project.ts` builds the `Project`; rules in `src/scanner/rules/*.ts` walk the AST).
 - **Python**: AST-based via `tree-sitter` + `tree-sitter-python` (`src/scanner/python-ast.ts` builds one indexed tree per file; `src/scanner/python-scanner.ts` runs the rules). Imports, calls, assignments, attributes, tuple/list targets, decorators, functions, scopes, arguments, dictionary fields, and strings must come from AST nodes — never reconstruct structure with raw-line regex. Regex is allowed only to classify a node's text after syntax establishes what the node is (for example, an injection phrase inside an AST-confirmed tool-description string). LLM receivers are bound from SDK constructor assignment nodes, so renamed clients remain visible. Tree-sitter error recovery is deliberate: a malformed file is scanned, not allowed to abort the repository.
 - **Config/content files scanned off disk directly** (not via the ts-morph `Project`): `src/scanner/mcp-config-scanner.ts` (`.mcp.json`, `claude_desktop_config.json`, `.cursor/mcp.json` → `MCP004`–`MCP006`) and `src/scanner/skill-scanner.ts` (Agent Skill bundles → `SKL001`–`SKL005`, reusing the same invisible-Unicode/injection-phrase/cross-reference checks in `tool-poisoning-checks.ts` that the MCP tool-poisoning rules use).
+- **Agent and editor configs** (`src/scanner/agent-config-scanner.ts` → `CFG001`–`CFG006`): commands a cloned repo runs on its own, from `.claude`/`.codex`/`.cursor`/`.gemini` hooks and `.vscode/tasks.json` `folderOpen` tasks. Never report a hook for existing: `modelcontextprotocol/servers` ships the same `node <repo script>` shape the worms use. A `*_BASE_URL` override is `heuristic` because gateways are the overwhelmingly common case. Write new test commands with `.example` hosts and avoid copying live malware strings, which antivirus quarantines on contributors' machines.
 - **Dependency advisories** (`DEP001`–`DEP003`) run out of `src/scanner/dependency-guard.ts` against two bundled sources: the hand-curated `src/scanner/advisories.ts` (in-the-wild malicious releases) and the generated `src/scanner/advisories-generated.ts` (HIGH/CRITICAL OSV advisories for an LLM/MCP/RAG watchlist, regenerated with `npm run sync-advisories`). DEP003 always runs offline; DEP001/DEP002 (registry lookups, typosquat detection) are opt-in via `--check-dependencies` since they need network access.
 
 `src/scanner/scan.ts` (`scanRepositoryDetailed`) is the entry point that runs all of the above, merges findings, dedupes, and applies `// secureai-ignore RULE_ID: reason` suppression comments.
@@ -91,6 +92,16 @@ Two modules exist specifically to defeat the published scanner-evasion technique
 - **`src/scanner/skill-bundle.ts`** — walks a skill's whole directory, ignoring the skip-lists used elsewhere (`build/`, `docs/`, `.git/`, renamed extensions, oversized files are head-read not skipped). Inside a bundle's `.git/`, any file that is not a git internal (see `GIT_INTERNAL_ENTRIES`) is `proven`-tier on its own — nothing else writes there. **SKL005 deliberately does not call `isTestFilePath`**: a payload in `*.test.ts` is the published attack precisely because every other scanner demotes or skips it, and test runners auto-execute those files. Do not "fix" that by adding the demotion back.
 
 Because a bundle can be an entire repository (when `SKILL.md` sits at a repo root), both bundle rules require a *linked* conjunction rather than co-occurrence: SKL004's unpack directive must name the blob, and SKL005's credential read and egress must be within `EXFIL_PROXIMITY_LINES` of each other in the same file. Loosening either is how these rules would start firing on ordinary monorepos.
+
+### MCP tool-argument taint (MCP013/MCP014)
+
+`src/scanner/rules/mcp-tool-arg-sink.ts` (TS) and `checkMcpToolArgSink` in `python-scanner.ts` treat **MCP tool arguments** as the taint source: the model writes them, so a prompt injection chooses them. That source is what keeps these rules in scope; a value from an ordinary HTTP form reaching `exec` is general SAST and stays out. Three conventions are load-bearing:
+
+- **Report only an intent the code fails to keep.** MCP013 needs the argument *composed into a fixed command*; MCP014 needs it *joined onto a base directory*. A by-design "run any command" or "read any file" tool is `heuristic`. Don't promote it: on 25 popular servers this distinction is the difference between zero findings and noise.
+- **Guards must actually validate.** A membership test counts only against an allowlist (or a metacharacter probe on the value), and a regex only when it is anchored or probes metacharacters. `fileText.includes(x)` and `x.match(/host\/(.+)/)` don't validate anything, and treating them as guards hid two real CVEs.
+- **Sinks use reaching definitions.** A variable reused across `switch` cases is judged by the write that reaches each `exec` (or each wrapper call), not by any write in the function. Flow-insensitive taint produced false positives in mcp-server-kubernetes.
+
+Recall is checked against published CVEs, not only fixtures: the vulnerable commit must fire and the fix commit must be clean (see `docs/RealWorldFindings.md`). Re-run that check when changing these rules.
 
 ### The evidence-tier contract (this is the core design principle)
 
@@ -115,8 +126,13 @@ Any change to a rule's detection logic must be checked against this corpus, **an
 
 `Finding[]` → evidence filter (`--paranoid`) → confidence filter (`--min-confidence`) → severity filter → baseline diff (`src/scanner/baseline.ts`, tracks new/changed only) → report (`src/scanner/reporter.ts`, formats: terminal, `sarif`, `json`, `markdown`, `html`).
 
+### Coverage is part of the result
+
+`ScanResult.coverage` (`src/scanner/coverage.ts`) records what was read, what no rule covers, what could not be parsed, and which rules crashed. The reporter prints a green tick only when something was read and nothing failed. Any new off-disk scanner must take a `ConfigInputs` and push every file it reads to `read` or `unparsed`; swallowing a parse error silently turns it into "clean".
+
 ### Other entry points
 
+- `src/scanner/installed.ts` — `secureai-scan installed`: audits the per-user MCP configs of known AI clients (Claude Code incl. per-project servers in `~/.claude.json`, Claude Desktop, Cursor, VS Code, Windsurf, Gemini CLI, Cline, Roo Code, Amazon Q) and `~/.claude/skills`. It stages **only the server entries** of each config into a private temp dir, runs the unchanged config/advisory scanners there, and maps findings back to the real file and line. Never stage or echo anything else from a client config: `~/.claude.json` also holds session tokens. `--deep` fetches npm-launched servers via `fetch-target.ts` and is the only network path; tests inject `fetchPackage` to stay offline.
 - `src/scanner/bom.ts` — AI-BOM generation (`secureai-scan bom`), inventories SDKs/models/vector stores/MCP servers.
 - `src/scanner/threat-model.ts` — generates `THREAT_MODEL.md` with an OWASP LLM/ASI/MCP coverage matrix, driven entirely off `src/scanner/catalog.ts`'s `RULE_CATALOG`/`FRAMEWORK_MAP` (add a rule there and the matrix updates itself — no separate wiring needed except `CATEGORY_LABELS`/`buildTrustBoundaries` for a genuinely new rule-ID prefix).
 - `src/scanner/explainer.ts` + `src/scanner/catalog.ts` — power `secureai-scan explain <RULE_ID>` (static per-rule why/exploit/fix content keyed by rule ID). **Every new rule needs an entry in both** — `explainer.ts` silently falls back to generic boilerplate for unregistered IDs, which is easy to miss since nothing fails a build or test over it.

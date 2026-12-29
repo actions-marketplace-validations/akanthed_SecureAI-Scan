@@ -1,11 +1,15 @@
 import path from "node:path";
-import type { Finding, RuleContext } from "./types.js";
+import type { ConfigInputs, Finding, RuleContext } from "./types.js";
 import { RULES } from "./rules/index.js";
 import { createScanProject } from "./project.js";
 import { selectRules } from "./filters.js";
 import { scanPythonFiles } from "./python-scanner.js";
 import { scanMcpConfigs } from "./mcp-config-scanner.js";
+import { scanLiteLlmConfigs } from "./litellm-config-scanner.js";
 import { scanSkillFiles } from "./skill-scanner.js";
+import { scanAgentConfigs } from "./agent-config-scanner.js";
+import { countUncoveredSources, coverageCounts, type ScanCoverage } from "./coverage.js";
+import { dependencyManifests } from "./dependency-guard.js";
 import type { SourceFile } from "ts-morph";
 
 export interface ScanResult {
@@ -13,6 +17,8 @@ export interface ScanResult {
   ignoredFindings: IgnoredFinding[];
   scannedFiles: string[];
   pythonFiles?: string[];
+  /** What was read, what was present but not readable by any rule, and what failed. */
+  coverage: ScanCoverage;
 }
 
 export interface IgnoredFinding {
@@ -35,10 +41,23 @@ export function scanRepositoryDetailed(
   };
 
   const findings: Finding[] = [];
+  const failedRules: string[] = [];
   const activeRules = selectRules(RULES, options?.rules, options?.blockedRules);
 
   for (const rule of activeRules) {
-    findings.push(...rule.run(context));
+    try {
+      findings.push(...rule.run(context));
+    } catch (err) {
+      // A crash in one rule (e.g. a ts-morph type-checker failure on an
+      // unusual file in a large multi-tsconfig monorepo) must not silently
+      // discard every other rule's findings for the whole repository —
+      // found scanning BerriAI/litellm, where a single dashboard file
+      // crashed AI001 and took the entire scan down with it.
+      failedRules.push(rule.id);
+      console.error(
+        `Warning: rule ${rule.id} failed and was skipped: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
   }
 
   // Python scanning — merged into same findings list
@@ -49,16 +68,36 @@ export function scanRepositoryDetailed(
   });
   findings.push(...pythonResult.findings);
 
+  const newInputs = (): ConfigInputs => ({ read: [], unparsed: [] });
+  const [mcpInputs, agentInputs, liteLlmInputs, skillInputs] = [newInputs(), newInputs(), newInputs(), newInputs()];
+
   // MCP client config files (.mcp.json, claude_desktop_config.json, ...)
-  const mcpConfigFindings = scanMcpConfigs(rootPath, options?.skipPaths).filter(
+  const mcpConfigFindings = scanMcpConfigs(rootPath, options?.skipPaths, mcpInputs).filter(
     (f) =>
       (!options?.rules || options.rules.includes(f.rule_id)) &&
       !options?.blockedRules?.includes(f.rule_id),
   );
   findings.push(...mcpConfigFindings);
 
+  // Coding-agent and editor configs that run commands on their own
+  // (.claude/settings.json hooks, .vscode/tasks.json folderOpen, ...)
+  const agentConfigFindings = scanAgentConfigs(rootPath, options?.skipPaths, agentInputs).filter(
+    (f) =>
+      (!options?.rules || options.rules.includes(f.rule_id)) &&
+      !options?.blockedRules?.includes(f.rule_id),
+  );
+  findings.push(...agentConfigFindings);
+
+  // LiteLLM proxy config files (config.yaml)
+  const liteLlmConfigFindings = scanLiteLlmConfigs(rootPath, options?.skipPaths, liteLlmInputs).filter(
+    (f) =>
+      (!options?.rules || options.rules.includes(f.rule_id)) &&
+      !options?.blockedRules?.includes(f.rule_id),
+  );
+  findings.push(...liteLlmConfigFindings);
+
   // Agent Skill files (SKILL.md)
-  const skillFindings = scanSkillFiles(rootPath, options?.skipPaths).filter(
+  const skillFindings = scanSkillFiles(rootPath, options?.skipPaths, skillInputs).filter(
     (f) =>
       (!options?.rules || options.rules.includes(f.rule_id)) &&
       !options?.blockedRules?.includes(f.rule_id),
@@ -77,6 +116,20 @@ export function scanRepositoryDetailed(
     ignoredFindings,
     scannedFiles: sourceFiles.map((file) => file.getFilePath()),
     pythonFiles: pythonResult.scannedFiles,
+    coverage: {
+      checked: coverageCounts([
+        ["TS/JS", sourceFiles.length],
+        ["Python", pythonResult.scannedFiles.length],
+        ["MCP config", mcpInputs.read.length],
+        ["agent config", agentInputs.read.length],
+        ["Agent Skill", skillInputs.read.length],
+        ["LiteLLM config", liteLlmInputs.read.length],
+        ["dependency manifest", dependencyManifests(rootPath).length],
+      ]),
+      notCovered: countUncoveredSources(rootPath, options?.skipPaths),
+      unparsed: [...mcpInputs.unparsed, ...agentInputs.unparsed],
+      failedRules,
+    },
   };
 }
 

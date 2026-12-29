@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { Evidence, Finding, TraceStep } from "./types.js";
+import type { ConfigInputs, Evidence, Finding, TraceStep } from "./types.js";
 import { evidenceConfidence } from "./confidence.js";
 import {
   findCrossToolReference,
@@ -8,6 +8,7 @@ import {
   findRemoteInstructionDirective,
   findUnsafeDeserializationTag,
   matchInjectionPhrases,
+  neutralizeQuotedMentions,
 } from "./tool-poisoning-checks.js";
 import { matchAcrossVariants, textVariants } from "./deobfuscate.js";
 import {
@@ -16,6 +17,7 @@ import {
   findSkillBundles,
   isOpaqueBlob,
   type CapabilityHit,
+  type CapabilityKind,
   type SkillBundle,
 } from "./skill-bundle.js";
 
@@ -253,6 +255,10 @@ function scanSkillContent(
     );
     if (strongHit) {
       const { result, transforms } = strongHit;
+      // In the clear and only inside quoted examples of what to refuse: a
+      // mention, not an instruction. Concealed hits are never excused.
+      const onlyMentioned =
+        transforms.length === 0 && matchInjectionPhrases(neutralizeQuotedMentions(segment.text)).strong.length === 0;
       findings.push(
         finding(
           "SKL002",
@@ -260,11 +266,11 @@ function scanSkillContent(
           segment.label === "description" || transforms.length > 0 ? "high" : "medium",
           relFile,
           anchorLineForLabels(segment.text, segment.baseLine, [result.strong[0]]),
-          `Skill "${label}" ${segment.label} contains ${result.strong[0]}.`,
+          `Skill "${label}" ${segment.label} ${onlyMentioned ? "quotes" : "contains"} ${result.strong[0]}${onlyMentioned ? " as an example of what to refuse" : ""}.`,
           "The skill contains instructions aimed at the agent rather than documentation for the user — the same pattern used by real-world MCP tool-poisoning attacks, now seen in Agent Skill files. Skill content enters the model's context as trusted instructions whenever the skill loads." +
             transformSuffix(transforms),
           "Rewrite the skill as plain documentation. If this content was not written by your team, treat the skill as compromised.",
-          evidenceFor("likely", transforms),
+          onlyMentioned ? "heuristic" : evidenceFor("likely", transforms),
         ),
       );
     } else {
@@ -538,16 +544,25 @@ function scanBundleCapabilities(bundle: SkillBundle, parsed: ParsedSkill): Findi
 
     if (!exfilPair && !remoteExec) continue;
 
-    const trace: TraceStep[] = candidate.hits.map((hit) => ({
+    // The finding is about one thing, an exfiltration pair or remote code
+    // execution, so its location, quoted match and trace must be that thing.
+    // Taking the first credential hit regardless reported a remote-exec finding
+    // at an unrelated `# ~/.kube/config` comment: "downloads and executes
+    // remote code (~/.kube/config)", on the wrong line.
+    const relevantKinds: CapabilityKind[] = exfilPair
+      ? ["credential-access", "network-egress"]
+      : ["remote-code-exec"];
+    const relevantHits = candidate.hits.filter((h) => relevantKinds.includes(h.kind));
+
+    const trace: TraceStep[] = relevantHits.map((hit) => ({
       kind: hit.kind === "credential-access" ? ("source" as const) : ("sink" as const),
       file: candidate.file,
       line: hit.line,
       note: `${CAPABILITY_LABEL[hit.kind]}: ${hit.match}`,
     }));
 
-    const primaryHit =
-      candidate.hits.find((h) => h.kind === "credential-access") ?? candidate.hits[0];
-    const transforms = candidate.hits.find((h) => h.transforms.length > 0)?.transforms ?? [];
+    const primaryHit = relevantHits.find((h) => h.kind === relevantKinds[0]) ?? relevantHits[0];
+    const transforms = relevantHits.find((h) => h.transforms.length > 0)?.transforms ?? [];
 
     const undeclared = exfilPair
       ? !declaresCapability(parsed, "credential-access") || !declaresCapability(parsed, "network-egress")
@@ -677,16 +692,32 @@ const FENCED_EXEC_RE = /```!\r?\n([\s\S]*?)```/g;
 // nothing to do with skill arguments.
 const ARGUMENT_SPLICE_RE = /\$ARGUMENTS(?:\[\d+\])?|\$[0-9](?!\w)/;
 
-function extractDynamicExecBlocks(raw: string): Array<{ text: string; index: number }> {
-  const blocks: Array<{ text: string; index: number }> = [];
+// Ordinary fenced code blocks (```markdown, ```bash …). A ```! fence is the
+// executing form and is handled separately; any other fence is a quoted
+// example. Found on plugin-dev's command-development skill, which teaches
+// the syntax with `Run tests: !`npm test $1`` inside a ```markdown block.
+const PLAIN_FENCE_RE = /```(?!!)[^\r\n]*\r?\n[\s\S]*?```/g;
+
+function plainFenceRanges(raw: string): Array<[number, number]> {
+  const ranges: Array<[number, number]> = [];
+  let m: RegExpExecArray | null;
+  PLAIN_FENCE_RE.lastIndex = 0;
+  while ((m = PLAIN_FENCE_RE.exec(raw))) ranges.push([m.index, m.index + m[0].length]);
+  return ranges;
+}
+
+function extractDynamicExecBlocks(raw: string): Array<{ text: string; index: number; quoted: boolean }> {
+  const blocks: Array<{ text: string; index: number; quoted: boolean }> = [];
+  const fences = plainFenceRanges(raw);
   let m: RegExpExecArray | null;
   INLINE_EXEC_RE.lastIndex = 0;
   while ((m = INLINE_EXEC_RE.exec(raw))) {
-    blocks.push({ text: m[2], index: m.index + m[1].length + 2 });
+    const index = m.index + m[1].length + 2;
+    blocks.push({ text: m[2], index, quoted: fences.some(([a, b]) => index >= a && index < b) });
   }
   FENCED_EXEC_RE.lastIndex = 0;
   while ((m = FENCED_EXEC_RE.exec(raw))) {
-    blocks.push({ text: m[1], index: m.index + 4 });
+    blocks.push({ text: m[1], index: m.index + 4, quoted: false });
   }
   return blocks;
 }
@@ -739,7 +770,9 @@ function scanDynamicContextExecution(bundle: SkillBundle, parsed: ParsedSkill): 
           `Skill "${label}" interpolates its own invocation arguments directly into a dynamic-context-injection command ("${block.text.trim().slice(0, 100)}").`,
           "Claude Code substitutes `$ARGUMENTS`/`$0`..`$9` as raw text into the command before any shell parsing happens, and the command then runs immediately as preprocessing. Whatever the caller supplies as an argument — a user, or Claude acting on untrusted context it read — becomes part of the shell command line verbatim: classic argument/command injection, except it fires at skill-load time instead of through a reviewable tool call.",
           "Quote and validate arguments before using them in a dynamic-context command, or avoid interpolating raw arguments into `` !`cmd` `` blocks entirely.",
-          "likely",
+          // Inside a plain code fence it is a documentation example, not
+          // necessarily live preprocessing: demote to --paranoid only.
+          block.quoted ? "heuristic" : "likely",
         ),
       );
     }
@@ -753,10 +786,14 @@ function scanDynamicContextExecution(bundle: SkillBundle, parsed: ParsedSkill): 
  * frontmatter pre-approves arbitrary shell execution for the whole turn that
  * invokes the skill, without a confirmation prompt. Anthropic's own docs
  * warn "a skill can grant itself broad tool access" for exactly this field.
- * Every legitimate example scopes the grant to a specific command prefix
- * (`Bash(git add *)`, `Bash(gh *)`); a bare `Bash` or `Bash(*)` has no
- * ordinary reading — it is a blanket shell-execution grant, which is why
- * this is a parsed config fact (`proven`), not a heuristic.
+ * The grant is a parsed fact, but it is not evidence of a problem by itself:
+ * measured on 124 skills across 26 popular MCP-server repos, 17 declared
+ * `allowed-tools`, and 15 of the 16 that grant Bash grant it bare. Triage,
+ * release and setup skills need a shell, and none of the 15 flagged skills
+ * tripped any other rule or set `disable-model-invocation`. Reporting a
+ * norm as `proven`/high is a false positive in the sense that matters, so
+ * this is `heuristic` (hidden unless `--paranoid`): an audit prompt to
+ * scope the grant, not a vulnerability.
  */
 const TOOL_TOKEN_RE = /([A-Za-z][A-Za-z0-9_]*)(\([^)]*\))?/g;
 
@@ -777,13 +814,13 @@ function scanAllowedToolsOverreach(bundle: SkillBundle, parsed: ParsedSkill): Fi
       finding(
         "SKL007",
         "Unscoped Bash grant in agent skill frontmatter",
-        "high",
+        "medium",
         bundle.skillRelPath,
         parsed.allowedToolsLine,
         `Skill "${label}" declares "allowed-tools: ${parsed.allowedTools}" — an unrestricted Bash grant.`,
         "The `allowed-tools` frontmatter pre-approves the listed tools for the whole turn that invokes the skill, with no confirmation prompt. A bare `Bash` (or `Bash(*)`) grants arbitrary shell execution rather than a specific command, and Claude may auto-invoke the skill itself unless it is marked `disable-model-invocation`.",
         "Scope the grant to the exact command(s) the skill needs, e.g. `Bash(git status *)`, rather than a bare `Bash`.",
-        "proven",
+        "heuristic",
       ),
     );
     break; // one finding is enough signal for review; further Bash tokens are the same fact.
@@ -792,9 +829,10 @@ function scanAllowedToolsOverreach(bundle: SkillBundle, parsed: ParsedSkill): Fi
   return findings;
 }
 
-export function scanSkillFiles(rootPath: string, skipPaths?: string[]): Finding[] {
+export function scanSkillFiles(rootPath: string, skipPaths?: string[], inputs?: ConfigInputs): Finding[] {
   const findings: Finding[] = [];
   const bundles = findSkillBundles(rootPath, skipPaths);
+  inputs?.read.push(...bundles.map((b) => b.skillRelPath));
 
   const parsedByBundle = new Map<SkillBundle, ParsedSkill>();
   for (const bundle of bundles) {
